@@ -1,94 +1,139 @@
+# build-your-own-kafka
+
 > Forked from [buildthingsuseful/build-your-own-kafka](https://github.com/buildthingsuseful/build-your-own-kafka) (MIT licensed).
 >
-> **What I fixed and ran:** the original repo's Java source lived directly in `com/`, but with no `src/main/java` layout Maven silently compiled zero classes (still reported `BUILD SUCCESS`). I moved the code to the standard `src/main/java/com/...` path so it actually builds, then ran a real 3-broker cluster locally end to end: ZooKeeper coordination, controller election, topic/partition creation with leader-follower replication, and produce/consume across partitions.
+> **What I fixed and ran:** The original repository's Java source files were placed directly in `com/`, which caused Maven builds to silently compile zero classes without reporting an error. I restructured the project to follow the standard Maven layout (`src/main/java/com/...`), verified packaging into a runnable shaded JAR, and ran a 3-broker cluster locally end-to-end: ZooKeeper cluster coordination, controller election, partition creation, leader-to-follower replication, and multi-partition produce/consume workflows.
 
-# Building Your Own Kafka-like System From Scratch: A Step-by-Step Guide
+A lightweight distributed streaming broker and client in Java 11, based on the [buildthingsuseful tutorial project](https://github.com/buildthingsuseful/build-your-own-kafka). It features a custom binary TCP wire protocol, a segmented commit log storage engine with binary index lookups, and Apache ZooKeeper for cluster consensus, broker discovery, and partition leader election.
 
-If you're looking to truly understand Kafka's architecture by implementing a simplified version yourself, you've come to the right place. Rather than just copying code, we'll build SimpleKafka incrementally, understanding each component as we go. This approach will give you a deep understanding of distributed messaging systems.
+---
 
-## Workflow Summary
-This incremental staged approach allows you to build and understand each component of a Kafka-like system starting from stage 1 to stage 7 in detail:
+## What Works (Verified in Code)
 
-1. Set up the project structure
-2. Create the core protocol layer
-3. Implementing Zookeeper Integration
-4. Building the storage layer
-5. Build the broker
-6. Develop the client library
-7. Building higher level producer and consumer APIs
-8. Test the system
+- **Segmented Commit Log Storage**: Messages are appended sequentially to partition segments on disk under `data/<brokerId>/<topic>/<partition>/`. Segments roll over automatically when reaching 1MB (`DEFAULT_SEGMENT_SIZE`).
+- **Binary Search Indexing**: Each segment maintains a paired binary index (`%020d.index`) storing 16-byte records (relative offset and physical byte offset) for efficient message seeks.
+- **ZooKeeper Cluster Coordination**:
+  - Ephemeral znodes under `/brokers/<brokerId>` register active broker host and port.
+  - Ephemeral znode `/controller` performs leader election for cluster management.
+  - Persistent znodes under `/topics/<topic>/partitions/<partitionId>` record partition leader and follower replica sets.
+- **Controller-Driven Partition Placement**: The active controller distributes partition leaders and follower replicas round-robin across registered brokers and notifies follower brokers via TCP notifications.
+- **Leader-Follower Replication**: Partition leaders receive client produce requests, append records to local disk segments, and forward them to follower brokers via the internal `REPLICATE` wire protocol.
+- **Leader Routing & Forwarding**: Produce requests sent to non-leader brokers are automatically forwarded over TCP to the appropriate partition leader.
+- **Java Client Library**: Built-in `SimpleKafkaClient`, `SimpleKafkaProducer` (with partition routing and automatic topic creation), and `SimpleKafkaConsumer` (with offset seeking and background polling loops).
 
-## Stages 1 through 7
-For Stages 1 through 7, follow the detailed step by step [medium](https://medium.com/@buildthingsuseful/building-your-own-kafka-like-system-from-scratch-a-step-by-step-guide-d3c5f0a303c0) article while referencing the GitHub repository alongside it. This combination will help you progress through each section systematically.
+---
 
-By building each component yourself, you'll gain a deep understanding of Kafka's architecture and the design decisions behind it. This knowledge will be invaluable when working with the real Kafka or designing your own distributed systems.
+## Architecture Overview
 
-## Testing the System
-
-### 1. Compile the project using Maven:
-```shell
-mvn clean package
+```text
+                      +-------------------+
+                      | Apache ZooKeeper  |
+                      |  (:2181 ensemble) |
+                      +---------+---------+
+                                |
+             +------------------+------------------+
+             | Ephemeral /brokers, /controller     |
+             v                                     v
+   +--------------------+               +--------------------+
+   |   Broker 1 (:9091) |  REPLICATE    |   Broker 2 (:9092) |
+   |  (Partition Leader)| ------------> | (Partition Follower)|
+   +---------+----------+   (TCP NIO)   +---------+----------+
+             ^                                     ^
+             | PRODUCE / FETCH                     |
+             |                                     |
+   +---------+----------+               +---------+----------+
+   | SimpleKafkaProducer|               | SimpleKafkaConsumer|
+   +--------------------+               +--------------------+
 ```
 
-### 2. Start ZooKeeper
-```shell
-# Start ZooKeeper with default configuration
-zkServer start
+### Storage Engine Layout
 
-# If that doesn't work, try:
-zookeeper-server-start /usr/local/etc/kafka/zookeeper.properties
-
-# Or create a simple config file:
-echo "tickTime=2000" > zk.cfg
-echo "dataDir=/tmp/zookeeper" >> zk.cfg
-echo "clientPort=2181" >> zk.cfg
-zookeeper-server-start zk.cfg
+```text
+data/
+└── <brokerId>/
+    └── <topic>/
+        └── <partitionId>/
+            ├── 00000000000000000000.log    # Message payloads (4-byte length + payload)
+            ├── 00000000000000000000.index  # Index entries (8-byte offset + 8-byte file position)
+            ├── 00000000000000001024.log    # Rolled segment after 1MB
+            └── 00000000000000001024.index
 ```
 
-### 3. Start Multiple Broker Instances
-```shell
+### Wire Protocol
+
+Communication between clients and brokers uses a custom binary protocol over Java NIO `SocketChannel` connections with 1-byte opcodes:
+- `1` / `5`: `PRODUCE` / `PRODUCE_RESPONSE`
+- `2` / `6`: `FETCH` / `FETCH_RESPONSE`
+- `3` / `7`: `METADATA` / `METADATA_RESPONSE`
+- `4`: `CREATE_TOPIC`
+- `8`: `REPLICATE` (inter-broker replication)
+- `9`: `TOPIC_NOTIFICATION` (controller notifications)
+- `10`: `ERROR_RESPONSE`
+
+*(Note: This uses an internal binary wire format and is not wire-compatible with standard Apache Kafka clients).*
+
+---
+
+## Build and Run
+
+### Prerequisites
+- Java 11+ JDK
+- Apache Maven 3.6+
+- Apache ZooKeeper running locally (default: `localhost:2181`)
+
+### 1. Build the Package
+
+```bash
+mvn clean package -DskipTests
+```
+
+This compiles the source and produces a shaded uber-JAR at `target/build-your-own-kafka-1.0-SNAPSHOT.jar`.
+
+### 2. Start Broker Instances
+
+Open separate terminals to launch multiple brokers in a cluster:
+
+```bash
 # Terminal 1 - Broker 1
-java -cp target/build-your-own-kafka-1.0-SNAPSHOT.jar com.simplekafka.broker.SimpleKafkaBroker 1 localhost 9091 2181
+java -jar target/build-your-own-kafka-1.0-SNAPSHOT.jar 1 localhost 9091 2181
 
 # Terminal 2 - Broker 2
-java -cp target/build-your-own-kafka-1.0-SNAPSHOT.jar com.simplekafka.broker.SimpleKafkaBroker 2 localhost 9092 2181
+java -jar target/build-your-own-kafka-1.0-SNAPSHOT.jar 2 localhost 9092 2181
 
 # Terminal 3 - Broker 3
-java -cp target/build-your-own-kafka-1.0-SNAPSHOT.jar com.simplekafka.broker.SimpleKafkaBroker 3 localhost 9093 2181
+java -jar target/build-your-own-kafka-1.0-SNAPSHOT.jar 3 localhost 9093 2181
 ```
 
-### 4. Produce Messages
-```shell
+### 3. Produce Messages
+
+```bash
+# Usage: SimpleKafkaProducer <brokerHost> <brokerPort> <topic>
 java -cp target/build-your-own-kafka-1.0-SNAPSHOT.jar com.simplekafka.client.SimpleKafkaProducer localhost 9091 test-topic
 ```
 
-### 5. Consume Messages
-```shell
+### 4. Consume Messages
+
+```bash
+# Usage: SimpleKafkaConsumer <brokerHost> <brokerPort> <topic> <partition>
 java -cp target/build-your-own-kafka-1.0-SNAPSHOT.jar com.simplekafka.client.SimpleKafkaConsumer localhost 9091 test-topic 0
 ```
 
-### Key Concepts to Focus On During Testing
+---
 
-#### 1. Topic Partitioning and Replication
-Watch how a topic gets divided into partitions and how those partitions are distributed across brokers.
+## Not Implemented Yet (Technical Boundaries)
 
-#### 2. Leader and Follower Mechanics
-- How one broker becomes the leader
-- How followers replicate data from the leader
-- What happens when a leader fails and a new leader is elected
+To keep the educational scope focused, the following production Kafka features are not implemented:
 
-#### 3. The Controller Role
-- The controller is elected through ZooKeeper
-- It manages partition assignments
-- It handles broker failures
-- A new controller is elected if the current one fails
+- **Apache Kafka Wire Protocol**: Does not support official Kafka clients (`kafka-clients`, `librdkafka`, `kcat`).
+- **Consumer Groups & Dynamic Rebalancing**: No group coordinator protocol or server-side partition assignment across consumers.
+- **Server-Side Offset Management**: Consumer offsets are managed client-side in memory; there is no `__consumer_offsets` topic or ZooKeeper offset commit storage.
+- **Log Retention & Compaction**: Segments roll over at 1MB, but old segments are not deleted or compacted based on retention time or size limits.
+- **Dynamic ISR & High Watermark Isolation**: Replication is asynchronous; followers do not dynamically exit/enter an In-Sync Replica (ISR) set, and uncommitted reads are not gated behind a High Watermark (`HW`).
+- **Security & Encryption**: Plaintext TCP sockets without TLS encryption, SASL authentication, or ACL authorization.
+- **KRaft Consensus**: Broker metadata relies strictly on ZooKeeper and does not implement a Raft-based metadata quorum.
 
-#### 4. Message Persistence
-- The log segment structure
-- How messages are appended sequentially
-- How indices map offsets to file positions
+---
 
-#### 5. Client-Broker Protocol
-- The binary protocol format
-- Request/response patterns
-- How clients discover and connect to the right brokers
+## License
+
+MIT License. Forked from [buildthingsuseful/build-your-own-kafka](https://github.com/buildthingsuseful/build-your-own-kafka).
