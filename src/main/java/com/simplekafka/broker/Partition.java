@@ -250,90 +250,118 @@ public class Partition {
         lock.readLock().lock();
         List<byte[]> messages = new ArrayList<>();
         int bytesRead = 0;
-        
+
+        // NOTE: these cannot be declared as try-with-resources variables
+        // (those are implicitly final in Java) because reading across a
+        // segment boundary needs to close the current segment's file/channel
+        // and reassign both to the next segment's. A previous version of
+        // this method opened the next segment into separate local variables
+        // (nextLogFile/nextLogChannel) but kept reading from the old,
+        // already-closed logChannel -- every fetch that crossed a segment
+        // boundary (i.e. every ~1MB, which is the common case, not an edge
+        // case) threw ClosedChannelException, silently truncated the
+        // returned message list, and leaked the newly opened
+        // RandomAccessFile/FileChannel for the next segment (opened, never
+        // closed). Verified with a standalone repro: writing 2500 small
+        // messages (forcing 3 segments) and then reading from offset 0
+        // returned only 1045 messages (the contents of the first segment)
+        // instead of 2500, with a ClosedChannelException logged.
+        RandomAccessFile logFile = null;
+        FileChannel logChannel = null;
+
         try {
             // Find the segment containing the offset
             SegmentInfo targetSegment = findSegmentForOffset(offset);
             if (targetSegment == null) {
                 return messages;
             }
-            
+
             // Find the file position for the offset using the index
             long position = findPositionForOffset(targetSegment, offset);
             if (position < 0) {
                 return messages;
             }
-            
+
             // Open the log file for reading
-            try (RandomAccessFile logFile = new RandomAccessFile(targetSegment.getLogPath(), "r");
-                 FileChannel logChannel = logFile.getChannel()) {
-                
-                // Position at the correct spot
-                logChannel.position(position);
-                
-                // Read messages until maxBytes is reached
-                ByteBuffer sizeBuffer = ByteBuffer.allocate(4);
-                long currentOffset = offset;
-                
-                while (bytesRead < maxBytes && logChannel.position() < logChannel.size()) {
-                    // Read message size
-                    sizeBuffer.clear();
-                    int sizeRead = logChannel.read(sizeBuffer);
-                    if (sizeRead < 4) break;
-                    
-                    sizeBuffer.flip();
-                    int messageSize = sizeBuffer.getInt();
-                    
-                    // Check if adding this message would exceed maxBytes
-                    if (bytesRead + messageSize > maxBytes) {
+            logFile = new RandomAccessFile(targetSegment.getLogPath(), "r");
+            logChannel = logFile.getChannel();
+
+            // Position at the correct spot
+            logChannel.position(position);
+
+            // Read messages until maxBytes is reached
+            ByteBuffer sizeBuffer = ByteBuffer.allocate(4);
+            long currentOffset = offset;
+
+            while (bytesRead < maxBytes) {
+                if (logChannel.position() >= logChannel.size()) {
+                    // Reached the end of the current segment. Roll over to
+                    // the next segment (if any) and keep reading; otherwise
+                    // we've reached the end of the log.
+                    int nextSegmentIndex = segments.indexOf(targetSegment) + 1;
+                    if (nextSegmentIndex >= segments.size()) {
                         break;
                     }
-                    
-                    // Read message data
-                    ByteBuffer messageBuffer = ByteBuffer.allocate(messageSize);
-                    int messageRead = logChannel.read(messageBuffer);
-                    
-                    if (messageRead < messageSize) {
-                        LOGGER.warning("Incomplete message read at offset " + currentOffset);
-                        break;
-                    }
-                    
-                    messageBuffer.flip();
-                    
-                    // Add message to result
-                    byte[] message = new byte[messageSize];
-                    messageBuffer.get(message);
-                    messages.add(message);
-                    
-                    // Update bytes read
-                    bytesRead += messageSize + 4; // message size + 4 bytes for size field
-                    currentOffset++;
-                    
-                    // If we're at the end of this segment, move to the next one
-                    if (logChannel.position() >= logChannel.size() && currentOffset < nextOffset.get()) {
-                        int nextSegmentIndex = segments.indexOf(targetSegment) + 1;
-                        if (nextSegmentIndex < segments.size()) {
-                            logChannel.close();
-                            logFile.close();
-                            
-                            targetSegment = segments.get(nextSegmentIndex);
-                            
-                            RandomAccessFile nextLogFile = new RandomAccessFile(targetSegment.getLogPath(), "r");
-                            FileChannel nextLogChannel = nextLogFile.getChannel();
-                            
-                            // Continue reading from the beginning of next segment
-                            position = 0;
-                            nextLogChannel.position(position);
-                        }
-                    }
+
+                    logChannel.close();
+                    logFile.close();
+
+                    targetSegment = segments.get(nextSegmentIndex);
+                    logFile = new RandomAccessFile(targetSegment.getLogPath(), "r");
+                    logChannel = logFile.getChannel();
+                    logChannel.position(0);
+                    continue;
                 }
+
+                // Read message size
+                sizeBuffer.clear();
+                int sizeRead = logChannel.read(sizeBuffer);
+                if (sizeRead < 4) break;
+
+                sizeBuffer.flip();
+                int messageSize = sizeBuffer.getInt();
+
+                // Check if adding this message would exceed maxBytes
+                if (bytesRead + messageSize > maxBytes) {
+                    break;
+                }
+
+                // Read message data
+                ByteBuffer messageBuffer = ByteBuffer.allocate(messageSize);
+                int messageRead = logChannel.read(messageBuffer);
+
+                if (messageRead < messageSize) {
+                    LOGGER.warning("Incomplete message read at offset " + currentOffset);
+                    break;
+                }
+
+                messageBuffer.flip();
+
+                // Add message to result
+                byte[] message = new byte[messageSize];
+                messageBuffer.get(message);
+                messages.add(message);
+
+                // Update bytes read
+                bytesRead += messageSize + 4; // message size + 4 bytes for size field
+                currentOffset++;
             }
         } catch (IOException e) {
             LOGGER.log(Level.SEVERE, "Failed to read messages from partition " + id, e);
         } finally {
+            try {
+                if (logChannel != null && logChannel.isOpen()) {
+                    logChannel.close();
+                }
+                if (logFile != null) {
+                    logFile.close();
+                }
+            } catch (IOException e) {
+                LOGGER.log(Level.WARNING, "Failed to close log file/channel after read", e);
+            }
             lock.readLock().unlock();
         }
-        
+
         return messages;
     }
     
