@@ -1,5 +1,7 @@
 # build-your-own-kafka
 
+[![CI](https://github.com/ErenYeager1836/build-your-own-kafka/actions/workflows/ci.yml/badge.svg)](https://github.com/ErenYeager1836/build-your-own-kafka/actions/workflows/ci.yml)
+
 > Forked from [buildthingsuseful/build-your-own-kafka](https://github.com/buildthingsuseful/build-your-own-kafka) (MIT licensed).
 >
 > **What I fixed and ran:** The original repository's Java source files were placed directly in `com/`, which caused Maven builds to silently compile zero classes without reporting an error. I restructured the project to follow the standard Maven layout (`src/main/java/com/...`), verified packaging into a runnable shaded JAR, and ran a 3-broker cluster locally end-to-end: ZooKeeper cluster coordination, controller election, partition creation, leader-to-follower replication, and multi-partition produce/consume workflows.
